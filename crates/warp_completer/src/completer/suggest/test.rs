@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::iter::FromIterator;
 
 use typed_path::TypedPathBuf;
+use warp_util::path::ShellFamily;
 
 use super::{
-    CompleterOptions, CompletionsFallbackStrategy, SuggestionResults, SuggestionType, suggestions,
+    CompleterOptions, CompletionsFallbackStrategy, SuggestionResults, SuggestionType,
+    quote_for_shell, suggestions, unclosed_quote_in_token,
 };
 use crate::completer::context::CompletionContext;
 use crate::completer::engine::EngineDirEntry;
@@ -2382,5 +2384,113 @@ fn test_powershell_parser_directives_for_case_insensitivity() {
             &ctx
         ),
         vec!["-Force"]
+    );
+}
+
+/// Runs the completer at the end of the given line and returns the replacement
+/// text of the path suggestions.
+fn path_replacements_at_end_of_line<T: CompletionContext>(line: &str, ctx: &T) -> Vec<String> {
+    suggestions_for_test(
+        line,
+        line.len(),
+        CompleterOptions {
+            match_strategy: MatchStrategy::CaseInsensitive,
+            fallback_strategy: CompletionsFallbackStrategy::FilePaths,
+            suggest_file_path_completions_only: false,
+            parse_quotes_as_literals: false,
+        },
+        ctx,
+    )
+    .into_iter()
+    .flat_map(|res| res.suggestions)
+    .filter(|s| s.suggestion.file_type.is_some())
+    .map(|s| s.suggestion.replacement.to_string())
+    .collect()
+}
+
+fn quoted_path_completion_context(
+    entries: impl IntoIterator<Item = EngineDirEntry>,
+) -> FakeCompletionContext {
+    let registry = create_test_command_registry([ls_signature()]);
+    let pwd = TypedPathBuf::from(TEST_WORK_DIR);
+    let path_ctx = MockPathCompletionContext::new(pwd).with_entries_in_pwd(entries);
+    FakeCompletionContext::new(registry)
+        .with_top_level_commands(["ls"])
+        .with_path_completion_context(path_ctx)
+}
+
+#[test]
+pub fn test_completes_path_inside_single_quote() {
+    let ctx = quoted_path_completion_context([EngineDirEntry::test_file("one two")]);
+
+    // The replacement is inserted inside the quote the user opened, so it keeps
+    // that quote and closes it rather than backslash-escaping the space.
+    assert_eq!(
+        path_replacements_at_end_of_line(r"ls 'one", &ctx),
+        [r"'one two'"]
+    );
+}
+
+#[test]
+pub fn test_completes_path_inside_double_quote() {
+    let ctx = quoted_path_completion_context([EngineDirEntry::test_file("one two")]);
+
+    assert_eq!(
+        path_replacements_at_end_of_line(r#"ls "one"#, &ctx),
+        [r#""one two""#]
+    );
+}
+
+#[test]
+pub fn test_completes_path_inside_single_quote_with_apostrophe_in_name() {
+    let ctx = quoted_path_completion_context([EngineDirEntry::test_file("it's here")]);
+
+    assert_eq!(
+        path_replacements_at_end_of_line(r"ls 'it", &ctx),
+        [r"'it'\''s here'"]
+    );
+}
+
+#[test]
+fn test_unclosed_quote_in_token() {
+    let span = |start, end| Span::new(start, end);
+
+    assert_eq!(unclosed_quote_in_token("ls 'one", span(3, 7)), Some('\''));
+    assert_eq!(unclosed_quote_in_token("ls \"one", span(3, 7)), Some('"'));
+    assert_eq!(unclosed_quote_in_token("ls '", span(3, 4)), Some('\''));
+    // A quote the user has already closed is not the quote context.
+    assert_eq!(unclosed_quote_in_token("ls 'one two'", span(3, 12)), None);
+    assert_eq!(unclosed_quote_in_token("ls one", span(3, 6)), None);
+    assert_eq!(unclosed_quote_in_token("ls one", span(3, 3)), None);
+}
+
+#[test]
+fn test_quote_for_shell_closes_quote_only_when_missing() {
+    // The editor auto-inserted a closing quote past the cursor.
+    assert_eq!(
+        quote_for_shell("one two", '\'', ShellFamily::Posix, false),
+        "'one two"
+    );
+    assert_eq!(
+        quote_for_shell("one two", '\'', ShellFamily::Posix, true),
+        "'one two'"
+    );
+    assert_eq!(
+        quote_for_shell("it's", '\'', ShellFamily::Posix, true),
+        r"'it'\''s'"
+    );
+    assert_eq!(
+        quote_for_shell("$HOME", '"', ShellFamily::Posix, true),
+        r#""\$HOME""#
+    );
+}
+
+#[test]
+pub fn test_unquoted_path_is_still_backslash_escaped() {
+    let ctx = quoted_path_completion_context([EngineDirEntry::test_file("one two")]);
+
+    assert_eq!(
+        path_replacements_at_end_of_line("ls one", &ctx),
+        [r"one\ two"]
     );
 }

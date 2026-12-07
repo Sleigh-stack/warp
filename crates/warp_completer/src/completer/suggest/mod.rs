@@ -14,6 +14,7 @@ pub use priority::Priority;
 use smol_str::SmolStr;
 use warp_command_signatures::IconType;
 use warp_core::ui::theme::AnsiColorIdentifier;
+use warp_util::path::ShellFamily;
 
 use super::EngineFileType;
 use super::coalesce::coalesce_completion_results;
@@ -628,11 +629,14 @@ pub async fn suggestions<T: CompletionContext>(
     options: CompleterOptions,
     ctx: &T,
 ) -> Option<SuggestionResults> {
+    // The editor may have auto-inserted a closing quote at the cursor, which is
+    // part of the completion context even though we only parse up to the cursor.
+    let rest_of_line = &line[pos..];
     let line = &line[0..pos];
     if line.trim().is_empty() {
         return None;
     }
-    suggestions_internal(line, session_env_vars, &options, ctx).await
+    suggestions_internal(line, rest_of_line, session_env_vars, &options, ctx).await
 }
 
 /// Produces `SuggestionResults` with the `replacement_span` if specified. If not specified,
@@ -640,6 +644,7 @@ pub async fn suggestions<T: CompletionContext>(
 #[async_recursion]
 async fn suggestions_internal<'a>(
     line: &str,
+    rest_of_line: &str,
     session_env_vars: Option<&'a HashMap<String, String>>,
     options: &CompleterOptions,
     ctx: &'a dyn CompletionContext,
@@ -685,6 +690,14 @@ async fn suggestions_internal<'a>(
         if path_completions.is_empty() {
             return None;
         }
+        let mut path_completions = path_completions;
+        quote_path_suggestions(
+            line,
+            rest_of_line,
+            replacement_span,
+            ctx.shell_family(),
+            &mut path_completions,
+        );
         return Some(SuggestionResults {
             suggestions: path_completions,
             replacement_span,
@@ -720,7 +733,14 @@ async fn suggestions_internal<'a>(
     )
     .await;
 
-    let suggestions = coalesce_completion_results(completion_results_by_type);
+    let mut suggestions = coalesce_completion_results(completion_results_by_type);
+    quote_path_suggestions(
+        line,
+        rest_of_line,
+        replacement_span,
+        ctx.shell_family(),
+        &mut suggestions,
+    );
 
     // Although we don't order the exact match and fuzzy completions here,
     // we do order them in filter_by_query which we run right after running the
@@ -732,6 +752,90 @@ async fn suggestions_internal<'a>(
         replacement_span,
         match_strategy: options.match_strategy,
     })
+}
+
+/// Applies the quoting the user opened in the token being completed to path
+/// suggestions.
+///
+/// Path suggestions carry shell-escaped replacements (e.g. `one\ two`), which is
+/// the representation to use when the replacement lands in an unquoted token.
+/// When the user has already opened a quote, that replacement is inserted inside
+/// the quoted string instead: escaping is then unnecessary, and the quote the
+/// user typed would be left without a closing quote (GH #5519).
+fn quote_path_suggestions(
+    line: &str,
+    rest_of_line: &str,
+    replacement_span: Span,
+    shell_family: Option<ShellFamily>,
+    suggestions: &mut [MatchedSuggestion],
+) {
+    let Some(quote) = unclosed_quote_in_token(line, replacement_span) else {
+        return;
+    };
+    // Editors that auto-insert a closing quote leave it just past the cursor, so
+    // the replacement must not add a second one.
+    let with_closing_quote = !rest_of_line.starts_with(quote);
+    let shell_family = shell_family.unwrap_or(ShellFamily::Posix);
+
+    for suggestion in suggestions.iter_mut() {
+        // Only path suggestions use the shell-escaped representation; other
+        // suggestion types (flags, commands, enums) are not shell words.
+        if suggestion.suggestion.file_type.is_none() {
+            continue;
+        }
+
+        let unescaped = shell_family.unescape(suggestion.suggestion.replacement.as_str());
+        suggestion.suggestion.replacement =
+            quote_for_shell(&unescaped, quote, shell_family, with_closing_quote).into();
+    }
+}
+
+/// Returns the quote character when `span` of `line` is inside a single or double
+/// quoted string that the user has not closed yet.
+fn unclosed_quote_in_token(line: &str, span: Span) -> Option<char> {
+    let token = line.get(std::ops::Range::<usize>::from(span))?;
+    let quote = token.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+
+    (!token.ends_with(quote) || token.len() == quote.len_utf8()).then_some(quote)
+}
+
+/// Wraps `unescaped` in `quote`, escaping the characters that stay special inside
+/// that kind of quoted string.
+fn quote_for_shell(
+    unescaped: &str,
+    quote: char,
+    shell_family: ShellFamily,
+    with_closing_quote: bool,
+) -> String {
+    let mut quoted = String::with_capacity(unescaped.len() + 2);
+    quoted.push(quote);
+
+    for c in unescaped.chars() {
+        match (shell_family, quote, c) {
+            // Nothing is special inside a POSIX single-quoted string, including
+            // the escape character, so an apostrophe is emitted by closing the
+            // quote, escaping the apostrophe and reopening the quote.
+            (ShellFamily::Posix, '\'', '\'') => quoted.push_str("'\\''"),
+            // PowerShell escapes an apostrophe by doubling it.
+            (ShellFamily::PowerShell, '\'', '\'') => quoted.push_str("''"),
+            // Both shells treat `"`, `$` and backticks as special inside double
+            // quotes; POSIX shells also treat the backslash as special.
+            (ShellFamily::Posix, '"', '"' | '$' | '`' | '\\') => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            (ShellFamily::PowerShell, '"', '"' | '$' | '`') => {
+                quoted.push('`');
+                quoted.push(c);
+            }
+            _ => quoted.push(c),
+        }
+    }
+
+    if with_closing_quote {
+        quoted.push(quote);
+    }
+    quoted
 }
 
 #[cfg(test)]
